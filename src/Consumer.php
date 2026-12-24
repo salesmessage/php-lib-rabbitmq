@@ -11,6 +11,7 @@ use Illuminate\Queue\Worker;
 use Illuminate\Queue\WorkerOptions;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use Psr\Log\LoggerInterface;
 use Salesmessage\LibRabbitMQ\Queue\Jobs\RabbitMQJob;
@@ -176,9 +177,11 @@ class Consumer extends Worker
             // If the daemon should run (not in maintenance mode, etc.), then we can wait for a job.
             try {
                 $this->channel->wait(null, true, (int) $options->timeout);
-            } catch (AMQPRuntimeException $exception) {
+            } catch (AMQPRuntimeException|AMQPTimeoutException $exception) {
                 $this->exceptions->report($exception);
 
+                // kill() closes the connection normally first, which would wait again for one that does not answer.
+                $connection->dropConnection();
                 $this->kill(self::EXIT_ERROR, $options);
             } catch (Exception|Throwable $exception) {
                 $this->exceptions->report($exception);

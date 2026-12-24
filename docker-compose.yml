@@ -15,3 +15,17 @@ services:
     command: ["--listen=0.0.0.0", "--port=5679", "amqp://127.0.0.1:1"]
     ports:
       - "5679:5679"
+
+  # Accepts a connection and never answers.
+  silent-upstream:
+    image: busybox:1.37
+    command: ["nc", "-lk", "-p", "5681", "-e", "sleep", "86400"]
+
+  # AMQProxy whose upstream accepts connections and never answers: a client connects, and its channel.open gets no reply.
+  amqproxy-upstream-silent:
+    image: cloudamqp/amqproxy:3.2.2
+    command: ["--listen=0.0.0.0", "--port=5680", "amqp://silent-upstream:5681"]
+    depends_on:
+      - silent-upstream
+    ports:
+      - "5680:5680"

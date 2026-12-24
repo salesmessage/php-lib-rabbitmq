@@ -14,6 +14,8 @@ use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AMQPStreamConnection;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPConnectionClosedException;
+use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use Psr\Log\LoggerInterface;
 use Salesmessage\LibRabbitMQ\Consumer;
@@ -54,6 +56,9 @@ abstract class AbstractVhostsConsumer extends Consumer
     protected string $currentConnectionName = '';
 
     protected array $vhosts = [];
+
+    /** @var array<string, RabbitMQQueue> by connection name */
+    protected array $openedConnections = [];
 
     protected ?string $currentVhostName = null;
 
@@ -957,15 +962,17 @@ abstract class AbstractVhostsConsumer extends Consumer
             if ($this->channel) {
                 try {
                     $this->channel->close();
+                } catch (AMQPTimeoutException) {
+                    // Not waited for again when the next queue is on the same connection.
+                    $this->connection?->dropConnection();
                 } catch (\Exception $e) {
                     // Ignore close errors
                 }
                 $this->channel = null;
             }
 
-            $connection = $this->manager->connection(
-                ConnectionNameDto::getVhostConnectionName($this->currentVhostName, $this->configConnectionName)
-            );
+            $connectionName = ConnectionNameDto::getVhostConnectionName($this->currentVhostName, $this->configConnectionName);
+            $connection = $this->openedConnections[$connectionName] = $this->manager->connection($connectionName);
 
             try {
                 /** @var AMQPChannel $channel */
@@ -1021,9 +1028,44 @@ abstract class AbstractVhostsConsumer extends Consumer
                 }
 
                 $this->sleep(1);
+            } catch (AMQPTimeoutException|AMQPIOException $exception) {
+                $this->exitWithoutReply('initConnection.rpc_timeout', $exception);
+
+                return null;
             } finally {
                 $this->connectionMutex->unlock(self::MAIN_HANDLER_LOCK);
             }
+        }
+    }
+
+    /**
+     * The connection to the current vhost stopped answering or cannot be opened: exit, so that the worker is started again.
+     *
+     * The vhost stays indexed, since a silent proxy or network says nothing about it, but counts as just taken:
+     * otherwise every worker started next would begin with it again and none would reach the other vhosts.
+     */
+    protected function exitWithoutReply(string $logMessage, AMQPTimeoutException|AMQPIOException $exception): void
+    {
+        $this->logError($logMessage, [
+            'message' => $exception->getMessage(),
+            'trace' => $exception->getTraceAsString(),
+        ]);
+
+        $this->exceptions->report($exception);
+        $this->reserveCurrentSelection();
+
+        $this->dropConnections();
+        $this->kill(self::EXIT_SUCCESS, $this->workerOptions);
+    }
+
+    /**
+     * For a kill() after a connection failed: it makes every queue close its connection normally first, which would
+     * wait again for each one that no longer answers.
+     */
+    protected function dropConnections(): void
+    {
+        foreach ($this->openedConnections as $connection) {
+            $connection->dropConnection();
         }
     }
 

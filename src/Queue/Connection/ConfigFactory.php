@@ -11,6 +11,9 @@ class ConfigFactory
 
     protected const CONFIG_OPTIONS = 'options';
 
+    /** Seconds to wait for the reply to a call such as channel.open or queue.declare. */
+    public const DEFAULT_RPC_TIMEOUT = 10.0;
+
     /**
      * Create a config object from config array
      */
@@ -37,6 +40,7 @@ class ConfigFactory
 
             self::getHostFromConfig($connectionConfig, $config);
             self::getHeartbeatFromConfig($connectionConfig, $config);
+            self::getRpcTimeoutFromConfig($connectionConfig, $config);
             self::getNetworkProtocolFromConfig($connectionConfig, $config);
             self::getConnectionNameFromConfig($connectionConfig, $config);
         });
@@ -92,6 +96,21 @@ class ConfigFactory
         if (is_numeric($heartbeat) && intval($heartbeat) > 0) {
             $connectionConfig->setHeartbeat((int) $heartbeat);
         }
+    }
+
+    /**
+     * php-amqplib waits for a reply without a limit by default, so a peer that stops answering without closing the
+     * connection would block the process for good. 0 keeps that behaviour.
+     */
+    protected static function getRpcTimeoutFromConfig(AMQPConnectionConfig $connectionConfig, array $config): void
+    {
+        $timeout = Arr::get($config, self::CONFIG_OPTIONS.'.rpc_timeout');
+        $timeout = is_numeric($timeout) ? (float) $timeout : self::DEFAULT_RPC_TIMEOUT;
+
+        $connectionConfig->setChannelRPCTimeout($timeout);
+        // php-amqplib refuses an RPC timeout longer than the read and write timeout.
+        $connectionConfig->setReadTimeout(max($timeout, $connectionConfig->getReadTimeout()));
+        $connectionConfig->setWriteTimeout(max($timeout, $connectionConfig->getWriteTimeout()));
     }
 
     protected static function getNetworkProtocolFromConfig(AMQPConnectionConfig $connectionConfig, array $config): void

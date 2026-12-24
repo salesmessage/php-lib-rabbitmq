@@ -6,6 +6,7 @@ use Illuminate\Queue\WorkerOptions;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use Salesmessage\LibRabbitMQ\Queue\RabbitMQQueue;
 
 class DirectConsumer extends AbstractVhostsConsumer
@@ -39,18 +40,18 @@ class DirectConsumer extends AbstractVhostsConsumer
                 continue;
             }
 
+            // Cleared first: after a failed read the message of the previous one would be processed again.
+            $amqpMessage = null;
             try {
                 $this->connectionMutex->lock(self::MAIN_HANDLER_LOCK);
                 $amqpMessage = $this->channel->basic_get($this->currentQueueName);
             } catch (AMQPProtocolChannelException|AMQPChannelClosedException $exception) {
-                $amqpMessage = null;
-
                 $this->logError('daemon.channel_exception', [
                     'message' => $exception->getMessage(),
                     'trace' => $exception->getTraceAsString(),
                     'error_class' => get_class($exception),
                 ]);
-            } catch (AMQPRuntimeException $exception) {
+            } catch (AMQPRuntimeException|AMQPTimeoutException $exception) {
                 $this->logError('daemon.amqp_runtime_exception', [
                     'message' => $exception->getMessage(),
                     'trace' => $exception->getTraceAsString(),
@@ -58,6 +59,7 @@ class DirectConsumer extends AbstractVhostsConsumer
 
                 $this->exceptions->report($exception);
 
+                $this->dropConnections();
                 $this->kill(self::EXIT_SUCCESS, $this->workerOptions);
             } catch (\Throwable $exception) {
                 $this->logError('daemon.exception', [

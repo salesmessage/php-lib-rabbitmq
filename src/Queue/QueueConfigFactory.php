@@ -21,6 +21,11 @@ class QueueConfigFactory
                 $queueConfig->setDispatchAfterCommit($afterCommit);
             }
 
+            $rpcTimeoutReconnects = Arr::get($config, self::CONFIG_OPTIONS.'.rpc_timeout_reconnects');
+            if (is_numeric($rpcTimeoutReconnects)) {
+                $queueConfig->setRpcTimeoutReconnects((int) $rpcTimeoutReconnects);
+            }
+
             self::getOptionsFromConfig($queueConfig, $config);
         });
     }
