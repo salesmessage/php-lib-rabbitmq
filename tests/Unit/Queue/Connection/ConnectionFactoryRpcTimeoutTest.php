@@ -7,12 +7,14 @@ use PhpAmqpLib\Connection\AMQPConnectionFactory;
 use PhpAmqpLib\Connection\AMQPLazyConnection;
 use PhpAmqpLib\Connection\AMQPLazySocketConnection;
 use PhpAmqpLib\Connection\AMQPStreamConnection;
-use PhpAmqpLib\Wire\IO\StreamIO;
+use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Wire\IO\StreamIO as BaseStreamIO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Salesmessage\LibRabbitMQ\Queue\Connection\ConfigFactory;
 use Salesmessage\LibRabbitMQ\Queue\Connection\ConnectionFactory;
+use Salesmessage\LibRabbitMQ\Queue\Connection\StreamIO;
 
 class ConnectionFactoryRpcTimeoutTest extends TestCase
 {
@@ -90,9 +92,42 @@ class ConnectionFactoryRpcTimeoutTest extends TestCase
         $this->assertEquals($expected, $this->tlsSettings(ConnectionFactory::make($config)));
     }
 
+    public function test_raised_timeouts_do_not_prolong_the_tls_handshake(): void
+    {
+        // php-amqplib gives up on a TLS handshake after twice the sum of the read and write timeout: 12 s, not 40 s.
+        $server = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) substr(strrchr(stream_socket_get_name($server, false), ':'), 1);
+        $io = new class('127.0.0.1', $port, 3.0, 10.0, null, true) extends StreamIO
+        {
+            public ?array $whileConnecting = null;
+
+            /** The step of php-amqplib right before the handshake; stops there, so that the test waits for nothing. */
+            protected function enable_keepalive(): void
+            {
+                $this->whileConnecting = [$this->read_timeout, $this->write_timeout];
+
+                throw new AMQPIOException('stop');
+            }
+
+            public function timeouts(): array
+            {
+                return [$this->read_timeout, $this->write_timeout];
+            }
+        };
+
+        try {
+            $io->connect();
+        } catch (AMQPIOException) {
+        }
+
+        $this->assertSame([3.0, 3.0], $io->whileConnecting);
+        $this->assertSame([10.0, 10.0], $io->timeouts());
+        $this->assertInstanceOf(StreamIO::class, ConnectionFactory::make(['secure' => true, 'hosts' => [['host' => '127.0.0.1']]])->getIO());
+    }
+
     private function tlsSettings(AbstractConnection $connection): array
     {
-        $context = (new \ReflectionProperty(StreamIO::class, 'context'))->getValue($connection->getIO());
+        $context = (new \ReflectionProperty(BaseStreamIO::class, 'context'))->getValue($connection->getIO());
 
         return stream_context_get_options($context)['ssl'] ?? [];
     }

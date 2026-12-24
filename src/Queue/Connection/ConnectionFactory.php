@@ -157,25 +157,12 @@ class ConnectionFactory
     protected static function createDefaultConnection(AMQPConnectionConfig $config): AMQPStreamConnection
     {
         return new StreamConnection(
-            $config->getHost(),
-            $config->getPort(),
-            $config->getUser(),
-            $config->getPassword(),
-            $config->getVhost(),
-            $config->isInsist(),
-            $config->getLoginMethod(),
-            $config->getLoginResponse(),
-            $config->getLocale(),
-            $config->getConnectionTimeout(),
+            $config,
             self::getReadWriteTimeout($config),
             // Without crypto_method and other SSL options php-amqplib would connect without TLS.
             $config->isSecure()
                 ? stream_context_create(['ssl' => ['crypto_method' => $config->getSslCryptoMethod()] + self::getSslOptions($config)])
-                : null,
-            $config->isKeepalive(),
-            $config->getHeartbeat(),
-            $config->getChannelRPCTimeout(),
-            $config
+                : null
         );
     }
 
