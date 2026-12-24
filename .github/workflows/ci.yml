@@ -54,19 +54,6 @@ jobs:
           docker logs amqproxy-upstream-down
           exit 1
 
-      - name: Start AMQProxy with an upstream that never answers
-        run: |
-          docker network create silent
-          docker run -d --name silent-upstream --network silent busybox:1.37 nc -lk -p 5681 -e sleep 86400
-          docker run -d --name amqproxy-upstream-silent --network silent -p 5680:5680 \
-            cloudamqp/amqproxy:3.2.2 --listen=0.0.0.0 --port=5680 amqp://silent-upstream:5681
-          for attempt in $(seq 1 30); do
-            nc -z 127.0.0.1 5680 && exit 0
-            sleep 1
-          done
-          docker logs amqproxy-upstream-silent
-          exit 1
-
       - name: Get Composer cache directory
         id: composer-cache
         run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"

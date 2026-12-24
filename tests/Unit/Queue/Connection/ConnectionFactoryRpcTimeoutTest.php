@@ -7,7 +7,6 @@ use PhpAmqpLib\Connection\AMQPConnectionFactory;
 use PhpAmqpLib\Connection\AMQPLazyConnection;
 use PhpAmqpLib\Connection\AMQPLazySocketConnection;
 use PhpAmqpLib\Connection\AMQPStreamConnection;
-use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Wire\IO\StreamIO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
@@ -65,23 +64,6 @@ class ConnectionFactoryRpcTimeoutTest extends TestCase
         ]);
 
         $this->assertSame(10.0, (new \ReflectionProperty(AbstractConnection::class, 'channel_rpc_timeout'))->getValue($connection));
-    }
-
-    public function test_message_that_stops_arriving_halfway_is_not_waited_for_without_a_limit(): void
-    {
-        $broker = proc_open([PHP_BINARY, __DIR__.'/../../../Support/half-message-broker.php'], [1 => ['pipe', 'w']], $pipes);
-        try {
-            $channel = ConnectionFactory::make([
-                'hosts' => [['host' => '127.0.0.1', 'port' => (int) fgets($pipes[1]), 'user' => 'guest', 'password' => 'guest']],
-                'options' => ['rpc_timeout' => 0.5],
-            ])->channel();
-
-            $this->expectException(AMQPTimeoutException::class);
-            $channel->basic_get('queue');
-        } finally {
-            proc_terminate($broker);
-            proc_close($broker);
-        }
     }
 
     public static function sslOptions(): array

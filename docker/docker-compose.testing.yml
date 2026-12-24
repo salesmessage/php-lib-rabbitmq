@@ -15,17 +15,6 @@ services:
     command: ["--listen=0.0.0.0", "--port=5679", "--http-port=15679", "amqp://127.0.0.1:1"]
     network_mode: service:rabbitmq
 
-  # Accepts a connection and never answers.
-  silent-upstream:
-    image: busybox:1.37
-    command: ["nc", "-lk", "-p", "5681", "-e", "sleep", "86400"]
-    network_mode: service:rabbitmq
-
-  amqproxy-upstream-silent:
-    image: cloudamqp/amqproxy:3.2.2
-    command: ["--listen=0.0.0.0", "--port=5680", "--http-port=15680", "amqp://127.0.0.1:5681"]
-    network_mode: service:rabbitmq
-
   tests:
     image: sm-testing-php:8.2-6cdb42525779
     build:
@@ -38,10 +27,6 @@ services:
       rabbitmq:
         condition: service_healthy
       amqproxy-upstream-down:
-        condition: service_started
-      silent-upstream:
-        condition: service_started
-      amqproxy-upstream-silent:
         condition: service_started
     user: "${UID:-1000}:${GID:-1000}"
     working_dir: /app

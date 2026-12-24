@@ -1265,12 +1265,11 @@ php artisan lib-rabbitmq:consume-vhosts test-group-1 rabbitmq_vhosts --name=mq-v
 
 ## Testing
 
-The tests are split into two suites. `Unit` needs no services. `Broker` needs RabbitMQ 4.3 or later on port 5672,
-an AMQProxy whose upstream is down on port 5679 and one whose upstream never answers on port 5680; start them with
-`docker compose`:
+The tests are split into two suites. `Unit` needs no services. `Broker` needs RabbitMQ 4.3 or later on port 5672
+and an AMQProxy whose upstream is down on port 5679; start both with `docker compose`:
 
 ```bash
-docker compose up -d rabbitmq amqproxy-upstream-down amqproxy-upstream-silent
+docker compose up -d rabbitmq amqproxy-upstream-down
 ```
 
 Or run everything in containers, without PHP or the services on the machine: `sh docker/test.sh`

@@ -1,8 +1,7 @@
 # Tests in Docker
 
 `docker-compose.testing.yml` runs the tests of this package in an isolated stack, the way CI does: RabbitMQ on port 5672,
-an AMQProxy whose broker is down on 5679 and one whose broker never answers on 5680, all on `localhost` and nothing
-published on the host. Every checkout (a clone or a git worktree) runs under a project name of its own, so several can
+and an AMQProxy whose broker is down on 5679, both on `localhost` and nothing published on the host. Every checkout (a clone or a git worktree) runs under a project name of its own, so several can
 run at the same time without touching each other.
 
 ## Run
