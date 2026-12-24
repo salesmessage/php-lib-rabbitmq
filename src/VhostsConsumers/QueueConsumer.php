@@ -6,6 +6,7 @@ use Illuminate\Queue\WorkerOptions;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use Salesmessage\LibRabbitMQ\Exceptions\MutexTimeout;
 use Salesmessage\LibRabbitMQ\Queue\RabbitMQQueue;
@@ -48,7 +49,7 @@ class QueueConsumer extends AbstractVhostsConsumer
             try {
                 $this->connectionMutex->lock(self::MAIN_HANDLER_LOCK);
                 $this->channel->wait(null, true, (int) $this->workerOptions->timeout);
-            } catch (AMQPRuntimeException $exception) {
+            } catch (AMQPRuntimeException|AMQPTimeoutException $exception) {
                 $this->logError('daemon.amqp_runtime_exception', [
                     'message' => $exception->getMessage(),
                     'trace' => $exception->getTraceAsString(),
@@ -56,6 +57,7 @@ class QueueConsumer extends AbstractVhostsConsumer
 
                 $this->exceptions->report($exception);
 
+                $this->dropConnections();
                 $this->kill(self::EXIT_SUCCESS, $this->workerOptions);
             } catch (\Throwable $exception) {
                 $this->logError('daemon.exception', [
@@ -198,6 +200,10 @@ class QueueConsumer extends AbstractVhostsConsumer
                 'trace' => $exception->getTraceAsString(),
                 'error_class' => get_class($exception),
             ]);
+        } catch (AMQPTimeoutException $exception) {
+            $this->exitWithoutReply('startConsuming.rpc_timeout', $exception);
+
+            return null;
         } finally {
             $this->connectionMutex->unlock(self::MAIN_HANDLER_LOCK);
         }

@@ -6,7 +6,6 @@ use Exception;
 use Illuminate\Support\Arr;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
-use PhpAmqpLib\Connection\AMQPConnectionFactory;
 use PhpAmqpLib\Connection\AMQPLazyConnection;
 use PhpAmqpLib\Connection\AMQPLazySocketConnection;
 use PhpAmqpLib\Connection\AMQPLazySSLConnection;
@@ -45,11 +44,11 @@ class ConnectionFactory
          *  - Remove unused method: self::_createLazyConnection()
          */
         if (in_array($connection, [AMQPLazyConnection::class, AMQPLazySocketConnection::class, AMQPLazySSLConnection::class])) {
-            return self::_createLazyConnection($connection ?: AMQPLazyConnection::class, $config);
+            return self::_createLazyConnection($connection ?: AMQPLazyConnection::class, $config, $connectionConfig);
         }
 
         if (strtolower($connection) == self::CONNECTION_TYPE_DEFAULT) {
-            return AMQPConnectionFactory::create($connectionConfig);
+            return self::createDefaultConnection($connectionConfig);
         }
 
         return self::create($connection, $connectionConfig);
@@ -125,6 +124,7 @@ class ConnectionFactory
                     'read_write_timeout' => self::getReadWriteTimeout($config),
                     'keepalive' => $config->isKeepalive(),
                     'heartbeat' => $config->getHeartbeat(),
+                    'channel_rpc_timeout' => $config->getChannelRPCTimeout(),
                 ],
                 $config
             );
@@ -148,6 +148,21 @@ class ConnectionFactory
             $config->getChannelRPCTimeout(),
             $config->getNetworkProtocol(),
             $config
+        );
+    }
+
+    /**
+     * The same connection AMQPConnectionFactory of php-amqplib creates, with every read of a reply limited.
+     */
+    protected static function createDefaultConnection(AMQPConnectionConfig $config): AMQPStreamConnection
+    {
+        return new StreamConnection(
+            $config,
+            self::getReadWriteTimeout($config),
+            // Without crypto_method and other SSL options php-amqplib would connect without TLS.
+            $config->isSecure()
+                ? stream_context_create(['ssl' => ['crypto_method' => $config->getSslCryptoMethod()] + self::getSslOptions($config)])
+                : null
         );
     }
 
@@ -213,11 +228,20 @@ class ConnectionFactory
      *
      * @deprecated This is the fallback method, update your config asap. (example: connection => 'default')
      */
-    protected static function _createLazyConnection($connection, array $config): AbstractConnection
+    protected static function _createLazyConnection($connection, array $config, AMQPConnectionConfig $connectionConfig): AbstractConnection
     {
+        $options = Arr::get($config, 'options', []);
+
         return $connection::create_connection(
             Arr::shuffle(Arr::get($config, ConfigFactory::CONFIG_HOSTS, [])),
-            Arr::add(Arr::get($config, 'options', []), 'heartbeat', 0)
+            [
+                ...$options,
+                'heartbeat' => $options['heartbeat'] ?? 0,
+                'channel_rpc_timeout' => $connectionConfig->getChannelRPCTimeout(),
+                'read_write_timeout' => max($options['read_write_timeout'] ?? 0, self::getReadWriteTimeout($connectionConfig)),
+                'read_timeout' => max($options['read_timeout'] ?? 0, $connectionConfig->getReadTimeout()),
+                'write_timeout' => max($options['write_timeout'] ?? 0, $connectionConfig->getWriteTimeout()),
+            ]
         );
     }
 }

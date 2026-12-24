@@ -36,6 +36,8 @@ class QueueConfig
 
     protected float $publisherConfirmTimeout = 5.0;
 
+    protected int $rpcTimeoutReconnects = 2;
+
     protected array $options = [];
 
     /**
@@ -296,6 +298,21 @@ class QueueConfig
     public function setPublisherConfirmTimeout(float $timeout): QueueConfig
     {
         $this->publisherConfirmTimeout = max($timeout, 1);
+
+        return $this;
+    }
+
+    /**
+     * How many times a call that got no reply within the RPC timeout is repeated on a new connection.
+     */
+    public function getRpcTimeoutReconnects(): int
+    {
+        return $this->rpcTimeoutReconnects;
+    }
+
+    public function setRpcTimeoutReconnects(int $reconnects): QueueConfig
+    {
+        $this->rpcTimeoutReconnects = max($reconnects, 0);
 
         return $this;
     }

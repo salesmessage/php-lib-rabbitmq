@@ -6,6 +6,9 @@ use Illuminate\Events\CallQueuedListener;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPConnectionClosedException;
+use PhpAmqpLib\Exception\AMQPHeartbeatMissedException;
+use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use Psr\Log\LoggerInterface;
 use Salesmessage\LibRabbitMQ\Contracts\RabbitMQConsumable;
 use Salesmessage\LibRabbitMQ\Dto\ConnectionNameDto;
@@ -62,6 +65,18 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
 
     /** Whether the current run of the running unit got as far as writing its messages. */
     private bool $unitWriting = false;
+
+    /** The channel on which the running unit has written its messages and waits for their confirms. */
+    private ?AMQPChannel $awaitingConfirmOn = null;
+
+    /**
+     * The channel of a confirm that did not arrive in time: slow or lost with the connection, which the next publish
+     * checks first. It is closed there, once the connection is known to answer.
+     */
+    private ?AMQPChannel $unconfirmedChannel = null;
+
+    /** Of rpc_timeout_reconnects, how many the idle check already used; the publish that follows has the rest. */
+    private int $probeTimeouts = 0;
 
     /**
      * @param QueueConfig $config
@@ -245,32 +260,37 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
      * resets the proxy's idle timer) or fails, and only then is the connection re-established. An alive
      * connection is not reconnected: a vhost consumer shares it, and a reconnect would close the channel
      * that holds its unacked delivery. Callers run it before declaring anything, so the queues of a vhost
-     * recreated here are declared again by the publish that follows.
+     * recreated here are declared again by the publish that follows. A connection that gives no answer within the
+     * RPC timeout is as good as closed. One whose last confirm did not arrive in time is checked at any idle time.
      */
     private function probeIdleConnection(string $payload): void
     {
+        $unconfirmedChannel = $this->unconfirmedChannel;
+        $this->unconfirmedChannel = null;
+
         $connection = $this->getConnection();
-        if (! $connection->isConnected() || $connection->getHeartbeat() <= 0) {
+        if (! $connection->isConnected()) {
             return;
         }
 
         $idleSeconds = now()->getPreciseTimestamp() / 1_000_000 - $connection->getLastActivity();
-        if ($idleSeconds < $connection->getHeartbeat()) {
+        if ($unconfirmedChannel === null && ($connection->getHeartbeat() <= 0 || $idleSeconds < $connection->getHeartbeat())) {
             return;
         }
 
         try {
             parent::createChannel()->close();
-        } catch (AMQPConnectionClosedException|AMQPChannelClosedException $exception) {
-            $this->logger->warning('RabbitMQQueueBatchable.reconnect', [
-                'reason' => 'idle_guard',
-                'vhost' => $this->vhostName(),
-                'idle_seconds' => round($idleSeconds, 1),
-                'job' => self::jobName($payload),
-                'error' => $exception->getMessage(),
-            ]);
-
-            $this->recoverConnection($exception, 2);
+            $unconfirmedChannel?->close();
+        } catch (AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException $exception) {
+            $idleSeconds = round($idleSeconds, 1);
+            $timeouts = 0;
+            if ($this->isReplyTimeout($exception)) {
+                $this->reconnectAfterTimeout('idle_guard', $exception, $timeouts, $payload, $idleSeconds);
+            } else {
+                $this->logReconnect('idle_guard', $exception, $payload, $idleSeconds);
+                $this->reconnectAfterClosure('idle_guard', $exception, 2, $timeouts, $payload, $idleSeconds);
+            }
+            $this->probeTimeouts = $timeouts;
         }
     }
 
@@ -445,10 +465,10 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
     }
 
     /**
-     * @param AMQPConnectionClosedException|AMQPChannelClosedException $exception
+     * @param AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException|AMQPIOException $exception
      * @return bool
      */
-    private function isVhostFailedException(AMQPConnectionClosedException|AMQPChannelClosedException $exception): bool
+    private function isVhostFailedException(AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException|AMQPIOException $exception): bool
     {
         return VhostFailure::isMissing($exception, (new ConnectionNameDto($this->getConnectionName()))->getVhostName());
     }
@@ -461,6 +481,11 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
      *
      * When the proxy reports the broker unreachable, the recoveries after the first wait a little first
      * (BROKER_UNREACHABLE_PAUSES), so a call blocks up to about 1.4 s during an outage before it throws.
+     *
+     * A call that got no reply within the RPC timeout is repeated on a new connection too, up to
+     * rpc_timeout_reconnects times, but never once the unit has started to write: the message may be published.
+     * These are counted apart from the retries after a closed connection, but a reconnect after a closed connection
+     * that fails without a word from the broker uses them too.
      *
      * A publish unit always retries on its own, also when it starts while another unit runs (e.g. a job
      * dispatched from a timeout signal handler). An inner retry ($inner: opening a channel, or a publish that is
@@ -489,6 +514,7 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
         $outerPayload = $this->publishingPayload;
         $outerIdleSeconds = $this->publishingIdleSeconds;
         $outerWriting = $this->unitWriting;
+        $outerAwaitingConfirmOn = $this->awaitingConfirmOn;
         $this->publishingPayload = $payload;
         // Taken before the operation: a write into a closed socket updates the last activity before it fails.
         $this->publishingIdleSeconds = $this->idleSeconds();
@@ -496,35 +522,43 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
         $this->runningUnits++;
         try {
             $resends = 0;
-            for ($attempt = 0; ; $attempt++) {
+            $closures = 0;
+            $timeouts = $this->probeTimeouts;
+            $this->probeTimeouts = 0;
+            while (true) {
                 $this->unitWriting = false;
+                $this->awaitingConfirmOn = null;
                 try {
                     return $operation();
-                } catch (AMQPConnectionClosedException|AMQPChannelClosedException $exception) {
+                } catch (AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException $exception) {
+                    if ($this->isReplyTimeout($exception)) {
+                        if ($this->unitWriting) {
+                            $this->leaveAfterWrite();
+
+                            throw $this->asTimeout($exception);
+                        }
+
+                        $this->reconnectAfterTimeout('rpc_timeout', $exception, $timeouts, $this->publishingPayload, $this->publishingIdleSeconds);
+
+                        continue;
+                    }
+
                     // No retries left - surface the failure. A run that got as far as writing may have published
                     // its messages, so runs after one are bounded as on 1.83 and a message is not sent more often.
                     // Failures before that (opening a channel, declaring) get all the attempts; php-amqplib's
                     // connection check right before the write counts as a write.
-                    if ($attempt >= $operationAttempts || ($this->unitWriting && ++$resends > self::PUBLISH_RESENDS)) {
+                    if (++$closures > $operationAttempts || ($this->unitWriting && ++$resends > self::PUBLISH_RESENDS)) {
                         throw $exception;
                     }
 
-                    // Same line as the idle guard, so one alert covers every reconnect before a publish.
-                    $this->logger->warning('RabbitMQQueueBatchable.reconnect', [
-                        'reason' => 'detected_closed',
-                        'vhost' => $this->vhostName(),
-                        'idle_seconds' => $this->publishingIdleSeconds,
-                        'job' => null === $this->publishingPayload ? null : self::jobName($this->publishingPayload),
-                        'attempt' => $attempt + 1,
-                        'error' => $exception->getMessage(),
-                    ]);
+                    $this->logReconnect('detected_closed', $exception, $this->publishingPayload, $this->publishingIdleSeconds, $closures);
 
-                    $pause = self::BROKER_UNREACHABLE_PAUSES[min($attempt, count(self::BROKER_UNREACHABLE_PAUSES) - 1)];
+                    $pause = self::BROKER_UNREACHABLE_PAUSES[min($closures, count(self::BROKER_UNREACHABLE_PAUSES)) - 1];
                     if ($pause > 0 && VhostFailure::isBrokerUnreachable($exception)) {
                         $this->pauseBeforeReconnect($pause);
                     }
 
-                    $this->recoverConnection($exception, $reconnectAttempts);
+                    $this->reconnectAfterClosure('detected_closed', $exception, $reconnectAttempts, $timeouts, $this->publishingPayload, $this->publishingIdleSeconds);
                 }
             }
         } finally {
@@ -532,7 +566,124 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
             $this->publishingPayload = $outerPayload;
             $this->publishingIdleSeconds = $outerIdleSeconds;
             $this->unitWriting = $outerWriting;
+            $this->awaitingConfirmOn = $outerAwaitingConfirmOn;
         }
+    }
+
+    protected function waitForConfirms(AMQPChannel $channel): void
+    {
+        $this->awaitingConfirmOn = $channel;
+
+        parent::waitForConfirms($channel);
+    }
+
+    /**
+     * Whether a call waited for a reply (or a write for the socket) and got none in time.
+     *
+     * php-amqplib reports such a wait as a missed heartbeat when it has received nothing for 2 x heartbeat. Its check
+     * before a write throws the same exception without waiting or writing, but closes the socket, which resets the
+     * last activity: that one is a closed connection.
+     */
+    private function isReplyTimeout(\Throwable $exception): bool
+    {
+        return $exception instanceof AMQPTimeoutException
+            || ($exception instanceof AMQPHeartbeatMissedException && $this->getConnection()->getLastActivity() > 0);
+    }
+
+    private function asTimeout(\Throwable $exception): AMQPTimeoutException
+    {
+        return $exception instanceof AMQPTimeoutException
+            ? $exception
+            : new AMQPTimeoutException($exception->getMessage(), 0, 0, $exception);
+    }
+
+    /**
+     * A timeout after the messages were written, which are not sent again. A write that timed out may have left half a
+     * frame on the connection. A missing confirm may only be late, and closing the connection would take the unacked
+     * delivery from a vhost consumer sharing it, so the next publish checks the connection first.
+     */
+    private function leaveAfterWrite(): void
+    {
+        if ($this->awaitingConfirmOn !== null && $this->getConnection()->isConnected()) {
+            $this->unconfirmedChannel = $this->awaitingConfirmOn;
+            $this->confirmChannel = null;
+
+            return;
+        }
+
+        $this->dropConnection();
+    }
+
+    /**
+     * Replace a closed connection. When that fails without a word from the broker, go on as after a timeout.
+     *
+     * @throws AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException|AMQPIOException
+     */
+    private function reconnectAfterClosure(
+        string $reason,
+        AMQPConnectionClosedException|AMQPChannelClosedException $exception,
+        int $reconnectAttempts,
+        int &$timeouts,
+        ?string $payload,
+        ?float $idleSeconds
+    ): void {
+        try {
+            $this->recoverConnection($exception, $reconnectAttempts);
+        } catch (AMQPConnectionClosedException|AMQPTimeoutException|AMQPIOException $reconnectException) {
+            if ($this->isRefusedByBroker($reconnectException)) {
+                throw $reconnectException;
+            }
+
+            $this->reconnectAfterTimeout($reason, $reconnectException, $timeouts, $payload, $idleSeconds);
+        }
+    }
+
+    /** The broker or proxy closed the connection with a reply code (a missing or refused vhost, UPSTREAM_ERROR). */
+    private function isRefusedByBroker(\Throwable $exception): bool
+    {
+        return $exception instanceof AMQPConnectionClosedException && $exception->getCode() >= 300;
+    }
+
+    /**
+     * Replace a connection that gave no reply, counting every try, also one that cannot connect, in $timeouts.
+     *
+     * @throws AMQPTimeoutException|AMQPIOException When rpc_timeout_reconnects are used up.
+     * @throws AMQPConnectionClosedException When the broker refuses the new connection.
+     */
+    private function reconnectAfterTimeout(string $reason, \Throwable $exception, int &$timeouts, ?string $payload, ?float $idleSeconds): void
+    {
+        while (true) {
+            $this->dropConnection();
+            if (++$timeouts > $this->getRabbitMQConfig()->getRpcTimeoutReconnects()) {
+                throw $exception instanceof AMQPIOException ? $exception : $this->asTimeout($exception);
+            }
+
+            $this->logReconnect($reason, $exception, $payload, $idleSeconds, $timeouts);
+            try {
+                $this->recoverConnection($exception, 1);
+
+                return;
+            } catch (AMQPConnectionClosedException|AMQPTimeoutException|AMQPIOException $reconnectException) {
+                if ($this->isRefusedByBroker($reconnectException)) {
+                    throw $reconnectException;
+                }
+
+                $exception = $reconnectException;
+            }
+        }
+    }
+
+    /** One line for every reconnect before a publish, so that one alert covers them. */
+    private function logReconnect(string $reason, \Throwable $exception, ?string $payload, ?float $idleSeconds, ?int $attempt = null): void
+    {
+        $this->logger->warning('RabbitMQQueueBatchable.reconnect', [
+            'reason' => $reason,
+            'vhost' => $this->vhostName(),
+            'idle_seconds' => $idleSeconds,
+            'job' => $payload === null ? null : self::jobName($payload),
+            ...($attempt === null ? [] : ['attempt' => $attempt]),
+            'error' => $exception->getMessage(),
+        ]);
     }
 
     protected function pauseBeforeReconnect(float $seconds): void
@@ -567,10 +718,10 @@ class RabbitMQQueueBatchable extends BaseRabbitMQQueue
      * recovery, as on 1.83, so the number of recreations is bounded by the unit's attempts; the retried unit then
      * runs again and declares its queues again.
      *
-     * @throws AMQPConnectionClosedException|AMQPChannelClosedException The failure when the vhost cannot be recreated or the reconnect fails.
+     * @throws AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException|AMQPIOException The failure when the vhost cannot be recreated or the reconnect fails.
      */
     private function recoverConnection(
-        AMQPConnectionClosedException|AMQPChannelClosedException $exception,
+        AMQPConnectionClosedException|AMQPChannelClosedException|AMQPTimeoutException|AMQPIOException $exception,
         int $reconnectAttempts
     ): void {
         // Declare everything again after any reconnect: the vhost may have been deleted and recreated empty,

@@ -1047,6 +1047,48 @@ the publish fails with an `AMQPConnectionClosedException` after a bounded number
 reports the broker unreachable, the attempts after the first wait 0.2, 0.4 and 0.8 s, so a broker restart of up to
 about 1.4 s is ridden through and a publish during a longer outage throws after about 1.4 s.
 
+### RPC timeout
+
+Calls that need a reply from the broker (opening and closing a channel, declaring a queue, `basic_get`,
+`confirm_select`) wait for it for at most `rpc_timeout` seconds, `10` by default. Without a limit, a connection whose
+peer stops answering without closing it (a proxy, a load balancer, the network) blocks the process for good. `0`
+switches the limit off.
+
+```php
+
+'connections' => [
+    // ...
+
+    'rabbitmq_vhosts' => [
+        // ...
+
+        'options' => [
+            // ...
+
+            'rpc_timeout' => 10,
+            'rpc_timeout_reconnects' => 2,
+        ],
+    ],
+
+    // ...    
+],
+```
+
+- php-amqplib does not allow an RPC timeout longer than the read and write timeout, so both are raised from 3 s to
+  `rpc_timeout` when it is longer. The limit of a TLS handshake (`secure`) stays 12 s with the `default` connection.
+- `RabbitMQQueueBatchable` closes a connection that gave no reply and repeats the call on a new one, up to
+  `rpc_timeout_reconnects` times (`2` by default), then throws an `AMQPTimeoutException`, or an `AMQPIOException` when it
+  cannot connect: with the defaults after at most about 30 s (35 s with TLS), usually sooner when a new connection gets no answer either. Each repeat logs a `RabbitMQQueueBatchable.reconnect` warning with `reason: rpc_timeout` (`idle_guard` when the
+  check of an idle connection got no reply). After a timeout a publish is not repeated once it has started to write its
+  message. When only the confirm did not arrive in time, the next publish checks the connection first.
+- When a closed connection cannot be replaced (cannot connect, no answer, closed again during the handshake), the
+  reconnect is repeated up to `rpc_timeout_reconnects` times too. These repeats log `reason: detected_closed` with an
+  `attempt` that starts at 1 again, and the publish then throws the same two exceptions. A refusal with a reply code, such
+  as a missing vhost, is thrown at once. The first connect of a process is not repeated when it cannot connect.
+- A `lib-rabbitmq:consume-vhosts` worker that gets no reply after that exits, so whatever supervises it has to start it
+  again. The vhost stays indexed. A worker that gets no reply to `basic_get` exits at once, and the broker delivers its
+  unacknowledged messages again.
+
 ### SSL Secure
 
 If you need a secure connection to rabbitMQ server(s), you will need to add these extra config options.
@@ -1228,6 +1270,9 @@ and an AMQProxy whose upstream is down on port 5679; start both with `docker com
 ```bash
 docker compose up -d rabbitmq amqproxy-upstream-down
 ```
+
+Or run everything in containers, without PHP or the services on the machine: `sh docker/test.sh`
+([docker/README.md](docker/README.md)).
 
 To run the test suite you can use the following commands:
 

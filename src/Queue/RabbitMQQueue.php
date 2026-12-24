@@ -356,7 +356,7 @@ class RabbitMQQueue extends Queue implements QueueContract, RabbitMQQueueContrac
                 // We have to open a new channel. Because else the worker(s) are stuck in a loop, without processing.
                 try {
                     $this->getChannel(true);
-                } catch (AMQPChannelClosedException|AMQPConnectionClosedException $closed) {
+                } catch (AMQPChannelClosedException|AMQPConnectionClosedException|AMQPTimeoutException $closed) {
                     throw $this->lostConnection($closed);
                 }
 
@@ -365,6 +365,10 @@ class RabbitMQQueue extends Queue implements QueueContract, RabbitMQQueueContrac
 
             throw $exception;
         } catch (AMQPChannelClosedException|AMQPConnectionClosedException $exception) {
+            throw $this->lostConnection($exception);
+        } catch (AMQPTimeoutException $exception) {
+            $this->dropConnection();
+
             throw $this->lostConnection($exception);
         }
 
@@ -377,7 +381,7 @@ class RabbitMQQueue extends Queue implements QueueContract, RabbitMQQueueContrac
      * several phrases in its message for the worker to restart, otherwise the worker keeps working
      * with a broken connection.
      */
-    private function lostConnection(AMQPChannelClosedException|AMQPConnectionClosedException $exception): AMQPRuntimeException
+    private function lostConnection(AMQPChannelClosedException|AMQPConnectionClosedException|AMQPTimeoutException $exception): AMQPRuntimeException
     {
         return new AMQPRuntimeException(
             'Lost connection: '.$exception->getMessage(),
@@ -1132,9 +1136,17 @@ class RabbitMQQueue extends Queue implements QueueContract, RabbitMQQueueContrac
      */
     protected function waitForConfirms(AMQPChannel $channel): void
     {
-        $channel->wait_for_pending_acks_returns(
-            $this->getRabbitMQConfig()->getPublisherConfirmTimeout()
-        );
+        try {
+            $channel->wait_for_pending_acks_returns(
+                $this->getRabbitMQConfig()->getPublisherConfirmTimeout()
+            );
+        } catch (AMQPTimeoutException $exception) {
+            // php-amqplib waits for every unconfirmed message of a channel, so on this one the next confirmed publish
+            // would fail for the message of this one.
+            $this->confirmChannel = null;
+
+            throw $exception;
+        }
     }
 
     protected function jobRequestsConfirm($job): bool
@@ -1190,6 +1202,21 @@ class RabbitMQQueue extends Queue implements QueueContract, RabbitMQQueueContrac
                 }
                 $attempt++;
             }
+        }
+    }
+
+    /**
+     * Close a connection that stopped answering without a word to its peer. A normal close would wait for a reply once
+     * more for every open channel, and a reply that comes late after all would be taken for the reply to a later call.
+     */
+    public function dropConnection(): void
+    {
+        $connection = $this->getConnection();
+        $connection->getIO()?->close();
+        try {
+            // php-amqplib marks a connection and its channels closed only when it finds the socket gone.
+            $connection->select(0);
+        } catch (AMQPConnectionClosedException) {
         }
     }
 
