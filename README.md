@@ -1079,7 +1079,7 @@ switches the limit off.
   defaults.
 - `RabbitMQQueueBatchable` closes a connection that gave no reply and repeats the call on a new one, up to
   `rpc_timeout_reconnects` times (`2` by default), then throws an `AMQPTimeoutException`, or an `AMQPIOException` when it
-  cannot connect: with the defaults after about 30 s. Each repeat logs a `RabbitMQQueueBatchable.reconnect` warning with `reason: rpc_timeout` (`idle_guard` when the
+  cannot connect: with the defaults after at most about 30 s, sooner when a new connection gets no answer either. Each repeat logs a `RabbitMQQueueBatchable.reconnect` warning with `reason: rpc_timeout` (`idle_guard` when the
   check of an idle connection got no reply). After a timeout a publish is not repeated once it has started to write its
   message. When only the confirm did not arrive in time, the next publish checks the connection first.
 - When a closed connection cannot be replaced (cannot connect, no answer, closed again during the handshake), the
