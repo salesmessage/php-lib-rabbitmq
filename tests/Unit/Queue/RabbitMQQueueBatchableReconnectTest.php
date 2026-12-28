@@ -648,10 +648,10 @@ class RabbitMQQueueBatchableReconnectTest extends TestCase
         $this->logger->shouldNotHaveReceived('warning');
     }
 
-    public function test_publish_whose_write_timed_out_surfaces_the_timeout_without_a_reconnect(): void
+    public function test_publish_whose_write_timed_out_surfaces_the_timeout_and_the_next_one_uses_a_new_connection(): void
     {
-        // As on 1.83: a write timeout is not a closed connection, so it is neither retried nor recovered, and the
-        // next publish goes out on the same channel without a reconnect.
+        // Not retried: the message may have been written. The write may also have left half a frame, so nothing more
+        // may be sent on that connection.
         $publish = self::publishPaths()['pushRaw'][0];
         $this->publishesOnce($publish);
         $channel = $this->queue->getChannel();
@@ -662,12 +662,14 @@ class RabbitMQQueueBatchableReconnectTest extends TestCase
         } catch (AMQPTimeoutException) {
         }
 
+        $this->assertSame(0, $this->reconnects);
+        $this->assertSame([], $this->published);
+
         $publish($this->queue, self::QUEUE);
 
-        $this->assertSame(0, $this->reconnects);
+        $this->assertSame(1, $this->reconnects);
         $this->assertSame([['delivered', self::LISTENER]], $this->published);
-        $this->assertSame($channel, $this->queue->getChannel());
-        $this->logger->shouldNotHaveReceived('warning');
+        $this->assertNotSame($channel, $this->queue->getChannel());
     }
 
     public static function confirmSelectFailures(): array
@@ -1021,6 +1023,12 @@ class RabbitMQQueueBatchableReconnectTest extends TestCase
             $this->lastActivity = $this->secondsAgo(0);
         });
         $connection->shouldReceive('channel')->andReturnUsing(fn () => $this->openChannel());
+        $connection->shouldReceive('getIO')->andReturnNull();
+        $connection->shouldReceive('select')->andReturnUsing(function (): never {
+            $this->connectionClosedByPeer();
+
+            throw new AMQPConnectionClosedException('Broken pipe or closed connection');
+        });
 
         return $connection;
     }

@@ -1,0 +1,49 @@
+# How to run it and how the image tag is made: README.md next to this file.
+name: php-lib-rabbitmq-testing
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.3.1
+    healthcheck:
+      test: rabbitmq-diagnostics -q check_port_connectivity
+      interval: 5s
+      timeout: 10s
+      retries: 24
+
+  amqproxy-upstream-down:
+    image: cloudamqp/amqproxy:3.2.2
+    command: ["--listen=0.0.0.0", "--port=5679", "--http-port=15679", "amqp://127.0.0.1:1"]
+    network_mode: service:rabbitmq
+
+  tests:
+    image: sm-testing-php:8.2-6cdb42525779
+    build:
+      context: .
+      dockerfile: php-cli.Dockerfile
+      args:
+        VER: "8.2"
+    network_mode: service:rabbitmq
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      amqproxy-upstream-down:
+        condition: service_started
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ..:/app
+    environment:
+      HOME: /tmp
+      COMPOSER_HOME: /tmp/composer
+      # composer stops a script after 300 seconds by default
+      COMPOSER_PROCESS_TIMEOUT: "0"
+      # a missing RabbitMQ or AMQProxy fails the tests instead of skipping them, as in CI
+      CI: "true"
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        composer install --no-interaction --no-progress --prefer-dist
+        exec "$$@"
+      - tests
+    command: vendor/bin/phpunit --testsuite Unit,Broker

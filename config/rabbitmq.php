@@ -27,6 +27,16 @@ return [
     ],
 
     'options' => [
+        /**
+         * Seconds to wait for the reply to a call such as opening a channel or declaring a queue. Without a limit
+         * (0) a peer that stops answering without closing the connection blocks the process for good. A longer
+         * value also raises the read and write timeout (3 s) to it, as php-amqplib requires.
+         */
+        'rpc_timeout' => env('RABBITMQ_RPC_TIMEOUT', 10),
+        /**
+         * How many times the RabbitMQQueueBatchable worker repeats such a call on a new connection before it throws.
+         */
+        'rpc_timeout_reconnects' => env('RABBITMQ_RPC_TIMEOUT_RECONNECTS', 2),
         'queue' => [
             /**
              * Publisher confirms (ack on producing) are opted into per job by implementing
